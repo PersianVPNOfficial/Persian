@@ -11,7 +11,8 @@ async function setup(db) {
     db.prepare('CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id INTEGER NOT NULL, auth_at INTEGER NOT NULL)'),
     db.prepare('CREATE TABLE IF NOT EXISTS codes (code TEXT PRIMARY KEY, percent INTEGER NOT NULL, uses INTEGER NOT NULL)'),
     db.prepare("CREATE TABLE IF NOT EXISTS orders (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, plan TEXT NOT NULL, price INTEGER NOT NULL, code TEXT, status TEXT NOT NULL DEFAULT 'pending', created INTEGER NOT NULL)"),
-    db.prepare('CREATE TABLE IF NOT EXISTS limits (k TEXT PRIMARY KEY, n INTEGER NOT NULL, reset INTEGER NOT NULL)')
+    db.prepare('CREATE TABLE IF NOT EXISTS limits (k TEXT PRIMARY KEY, n INTEGER NOT NULL, reset INTEGER NOT NULL)'),
+    db.prepare('CREATE TABLE IF NOT EXISTS trials (device TEXT PRIMARY KEY, user_id INTEGER UNIQUE NOT NULL, created INTEGER NOT NULL)')
   ]);
   for (const column of ['ref TEXT', 'card TEXT']) {
     try { await db.prepare('ALTER TABLE orders ADD COLUMN ' + column).run(); } catch (e) { if (!String(e).includes('duplicate')) throw e; }
@@ -100,6 +101,19 @@ async function handle(path, body, request, env) {
     const last = await db.prepare('SELECT id, plan, price, status FROM orders WHERE user_id = ? ORDER BY id DESC').bind(u.id).first();
     const open = last && (last.status === 'draft' || last.status === 'pending');
     return { ...info(u), order: open ? last : null, lastStatus: last ? last.status : '', pay: open ? env.PAY_INFO || '' : '' };
+  }
+  if (path === '/trial') {
+    const u = await user(db, request);
+    await limit(db, 'trial:' + ip, 5);
+    const device = String(body.device || '');
+    if (!/^[A-Za-z0-9]{8,64}$/.test(device)) throw new Fail('bad');
+    if (u.sub_until) throw new Fail('trialused');
+    // Primary key and unique user make a second trial impossible, even with two quick taps.
+    try { await db.prepare('INSERT INTO trials (device, user_id, created) VALUES (?, ?, ?)').bind(await sha(device), u.id, Date.now()).run(); }
+    catch (e) { if (String(e).includes('UNIQUE')) throw new Fail('trialused'); throw e; }
+    const end = Date.now() + DAY;
+    await db.prepare('UPDATE users SET sub_until = ? WHERE id = ?').bind(end, u.id).run();
+    return info({ ...u, sub_until: end });
   }
   if (path === '/quote') {
     const u = await user(db, request);
