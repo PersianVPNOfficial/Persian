@@ -8,3 +8,4 @@ workers_dev = true
 binding = "DB"
 database_name = "persian"
 database_id = "67b33408-b6c0-4021-b535-4c0d017d50ee"
+# go
