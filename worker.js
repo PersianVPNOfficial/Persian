@@ -14,8 +14,8 @@ async function setup(db) {
     db.prepare('CREATE TABLE IF NOT EXISTS limits (k TEXT PRIMARY KEY, n INTEGER NOT NULL, reset INTEGER NOT NULL)'),
     db.prepare('CREATE TABLE IF NOT EXISTS trials (device TEXT PRIMARY KEY, user_id INTEGER UNIQUE NOT NULL, created INTEGER NOT NULL)')
   ]);
-  for (const column of ['ref TEXT', 'card TEXT']) {
-    try { await db.prepare('ALTER TABLE orders ADD COLUMN ' + column).run(); } catch (e) { if (!String(e).includes('duplicate')) throw e; }
+  for (const column of ['orders ADD COLUMN ref TEXT', 'orders ADD COLUMN card TEXT', 'users ADD COLUMN ref_by INTEGER', 'users ADD COLUMN rewarded INTEGER NOT NULL DEFAULT 0']) {
+    try { await db.prepare('ALTER TABLE ' + column).run(); } catch (e) { if (!String(e).includes('duplicate')) throw e; }
   }
   // An order without a receipt is only a draft; the admin never sees it.
   await db.prepare("UPDATE orders SET status = 'draft' WHERE status = 'pending' AND ref IS NULL").run();
@@ -72,9 +72,12 @@ async function handle(path, body, request, env) {
     await limit(db, 'reg:' + ip, 10);
     const name = cleanName(body.username), pass = password(body.password), recovery = newRecovery();
     if (!/^[a-z0-9_]{4,24}$/.test(name)) throw new Fail('username');
+    const invite = cleanName(body.ref);
+    const host = invite ? await db.prepare('SELECT id FROM users WHERE username = ?').bind(invite).first() : null;
+    if (invite && !host) throw new Fail('invite');
     let row;
     try {
-      row = await db.prepare('INSERT INTO users (username, pass, recovery, created) VALUES (?, ?, ?, ?) RETURNING id').bind(name, await seal(pass), await sha(recovery), Date.now()).first();
+      row = await db.prepare('INSERT INTO users (username, pass, recovery, created, ref_by) VALUES (?, ?, ?, ?, ?) RETURNING id').bind(name, await seal(pass), await sha(recovery), Date.now(), host ? host.id : null).first();
     } catch (e) { if (String(e).includes('UNIQUE')) throw new Fail('taken'); throw e; }
     return { token: await session(db, row.id), recovery, username: name, subUntil: 0, authUntil: Date.now() + REAUTH, now: Date.now() };
   }
@@ -100,7 +103,8 @@ async function handle(path, body, request, env) {
     const u = await user(db, request);
     const last = await db.prepare('SELECT id, plan, price, status FROM orders WHERE user_id = ? ORDER BY id DESC').bind(u.id).first();
     const open = last && (last.status === 'draft' || last.status === 'pending');
-    return { ...info(u), order: open ? last : null, lastStatus: last ? last.status : '', pay: open ? env.PAY_INFO || '' : '' };
+    const friends = await db.prepare('SELECT COUNT(*) AS n FROM users WHERE ref_by = ? AND rewarded = 1').bind(u.id).first();
+    return { ...info(u), invites: friends.n, order: open ? last : null, lastStatus: last ? last.status : '', pay: open ? env.PAY_INFO || '' : '' };
   }
   if (path === '/trial') {
     const u = await user(db, request);
@@ -155,9 +159,11 @@ async function handle(path, body, request, env) {
   const extend = (id, days) => db.prepare('UPDATE users SET sub_until = MAX(sub_until, ?) + ? WHERE id = ?').bind(Date.now(), days * DAY, id);
   if (path === '/admin/users') {
     const q = cleanName(body.q).replace(/[^a-z0-9_]/g, '');
-    const users = await db.prepare('SELECT username, sub_until AS subUntil FROM users WHERE instr(username, ?) > 0 OR ? = \'\' ORDER BY id DESC LIMIT 30').bind(q, q).all();
+    const now = Date.now();
+    const users = await db.prepare('SELECT username, sub_until AS subUntil FROM users WHERE (instr(username, ?) > 0 OR ? = \'\') AND sub_until > ? ORDER BY id DESC LIMIT 30').bind(q, q, body.active ? now : -1).all();
+    const stats = await db.prepare("SELECT (SELECT COUNT(*) FROM users) AS users, (SELECT COUNT(*) FROM users WHERE sub_until > ?) AS active, (SELECT COUNT(*) FROM trials) AS trials, (SELECT COUNT(*) FROM orders WHERE status = 'paid') AS sales, (SELECT COALESCE(SUM(price), 0) FROM orders WHERE status = 'paid') AS income, (SELECT COALESCE(SUM(price), 0) FROM orders WHERE status = 'paid' AND created > ?) AS month").bind(now, now - 30 * DAY).first();
     const orders = await db.prepare("SELECT o.id, o.plan, o.price, o.ref, o.card, u.username FROM orders o JOIN users u ON u.id = o.user_id WHERE o.status = 'pending' ORDER BY o.id DESC LIMIT 30").all();
-    return { users: users.results, orders: orders.results, now: Date.now() };
+    return { stats, users: users.results, orders: orders.results, now: Date.now() };
   }
   if (path === '/admin/charge') {
     const days = Math.trunc(+body.days);
@@ -173,6 +179,11 @@ async function handle(path, body, request, env) {
     const steps = [extend(o.user_id, PLANS[o.plan][0])];
     if (o.code) steps.push(db.prepare('UPDATE codes SET uses = uses - 1 WHERE code = ?').bind(o.code));
     await db.batch(steps);
+    // The inviter gets three days, once, for a friend's first real purchase.
+    if (o.price > 0) {
+      const friend = await db.prepare('UPDATE users SET rewarded = 1 WHERE id = ? AND rewarded = 0 AND ref_by IS NOT NULL RETURNING ref_by').bind(o.user_id).first();
+      if (friend) await extend(friend.ref_by, 3).run();
+    }
     return { ok: true };
   }
   if (path === '/admin/reject') {
