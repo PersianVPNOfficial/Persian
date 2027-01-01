@@ -62,6 +62,7 @@ async function discount(db, code) {
   if (!c) throw new Fail('code');
   return c.percent;
 }
+const extendAll = (db, days) => db.prepare('UPDATE users SET sub_until = MAX(sub_until, ?) + ?').bind(Date.now(), days * DAY).run();
 const newRecovery = () => random(8).toUpperCase().match(/.{4}/g).join('-');
 
 async function handle(path, body, request, env) {
@@ -171,6 +172,14 @@ async function handle(path, body, request, env) {
     if (!u || !days || Math.abs(days) > 1000) throw new Fail('bad');
     await extend(u.id, days).run();
     return { ok: true };
+  }
+  if (path === '/admin/gift') {
+    // One gift to everybody. The same gift id twice (double tap, retry) counts only once.
+    const days = Math.trunc(+body.days), gift = String(body.gift || '');
+    if (!(days > 0 && days <= 365) || !/^[a-z0-9]{6,40}$/.test(gift)) throw new Fail('bad');
+    await limit(db, 'gift:' + gift, 1);
+    const done = await extendAll(db, days);
+    return { ok: true, count: done.meta.changes };
   }
   if (path === '/admin/approve') {
     // Changing the status first means a double tap cannot charge twice.
